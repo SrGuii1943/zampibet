@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Caça ao Alimento Envenenado</title>
+    <!-- Carregamento do Tailwind CSS para design moderno e escuro -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --color-poison: #991b1b; /* Vermelho escuro para veneno */
+            --color-safe: #065f46;   /* Verde escuro para seguro */
+        }
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #111827; /* Fundo muito escuro */
+        }
+        .emoji-grid {
+            grid-template-columns: repeat(auto-fill, minmax(70px, 1fr));
+        }
+        .emoji-item {
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-size: 3rem;
+            height: 70px;
+            cursor: pointer;
+            transition: all 0.2s ease-in-out;
+            border: 3px solid transparent;
+        }
+        /* Efeito de hover dramático para o jogador 2 / Jogador Solo */
+        .emoji-item:not(.clicked):not(.poisoning-selection):hover {
+            transform: scale(1.1);
+            box-shadow: 0 0 15px rgba(255, 255, 255, 0.3);
+        }
+        .emoji-item.poisoning-selection:hover {
+            border-color: var(--color-poison);
+            transform: scale(1.05);
+        }
+        /* Classes para Game Over (Efeito Cinema) */
+        .game-over-modal {
+            background-color: rgba(0, 0, 0, 0.95);
+            animation: fadeIn 0.5s ease-out;
+            z-index: 50;
+        }
+        .game-over-lose {
+            background-color: var(--color-poison);
+            text-shadow: 0 0 15px rgba(255, 0, 0, 0.8);
+            animation: pulse-red 1.5s infinite alternate;
+        }
+        .game-over-win {
+            background-color: var(--color-safe);
+            text-shadow: 0 0 15px rgba(0, 255, 0, 0.8);
+            animation: pulse-green 1.5s infinite alternate;
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+        @keyframes pulse-red {
+            from { box-shadow: 0 0 20px 5px #ff0000; }
+            to { box-shadow: 0 0 40px 15px #ff0000; }
+        }
+        @keyframes pulse-green {
+            from { box-shadow: 0 0 20px 5px #00ff00; }
+            to { box-shadow: 0 0 40px 15px 10px #00ff00; }
+        }
+    </style>
+    <!-- Importações do Firebase -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // Variáveis globais (acessíveis via window)
+        window.db = null;
+        window.auth = null;
+        window.userId = null;
+        window.appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+
+        // Referência do documento de jogo (público para colaboração no mesmo dispositivo)
+        window.GAME_DOC_ID = 'single_device_poison_game_state';
+        window.gameDocRef = null;
+
+        // Emojis de Comida (30 únicos)
+        window.FOOD_EMOJIS = [
+            '🍣', '🍔', '🍕', '🍟', '🌮', '🍩', '🍪', '🍎', '🍌', '🍇', '🍓',
+            '🥝', '🥕', '🥦', '🌽', '🌶️', '🍜', '🍝', '🥘', '🍚', '🥩', '🍗',
+            '🍤', '🧀', '🍞', '🥐', '🎂', '🍫', '🍬', '🍿'
+        ];
+        
+        // Estrutura inicial do estado do jogo
+        window.INITIAL_GAME_STATE = {
+            gameState: 'SETUP', // 'SETUP', 'POISONING', 'GUESSING', 'GAME_OVER_WIN', 'GAME_OVER_LOSE'
+            mode: 'MULTIPLAYER', // 'MULTIPLAYER' ou 'BOT'
+            poisonedEmojiId: -1, // Índice do emoji envenenado
+            clickedIndices: [],  // Índices clicados pelo Jogador 2
+            timestamp: Date.now(),
+            starterUserId: '',
+        };
+
+        // --- Funções de Inicialização e Autenticação do Firebase ---
+
+        async function initializeFirebase() {
+            try {
+                // setLogLevel('Debug'); // Ativar logs de debug, se necessário
+                const app = initializeApp(firebaseConfig);
+                window.db = getFirestore(app);
+                window.auth = getAuth(app);
+                
+                // 1. Autenticação
+                if (typeof __initial_auth_token !== 'undefined') {
+                    await signInWithCustomToken(window.auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(window.auth);
+                }
+
+                window.userId = window.auth.currentUser?.uid || crypto.randomUUID();
+                
+                // 2. Referência ao Documento (Dados Públicos)
+                const docPath = `/artifacts/${window.appId}/public/data/poison_game/${window.GAME_DOC_ID}`;
+                window.gameDocRef = doc(window.db, docPath);
+
+                // 3. Iniciar Listener de Estado
+                setupGameListener();
+
+                document.getElementById('loading-state').classList.add('hidden');
+                document.getElementById('game-container').classList.remove('hidden');
+
+            } catch (error) {
+                console.error("Erro ao inicializar Firebase:", error);
+                document.getElementById('loading-state').innerHTML = `<p class="text-red-500">Erro ao carregar o jogo. Verifique o console.</p>`;
+            }
+        }
+
+        // --- Listener de Jogo ---
+
+        function setupGameListener() {
+            if (!window.gameDocRef) return;
+
+            onSnapshot(window.gameDocRef, (docSnap) => {
+                let state;
+                if (docSnap.exists()) {
+                    state = docSnap.data();
+                } else {
+                    // Se o documento não existir, usa o estado inicial
+                    state = window.INITIAL_GAME_STATE;
+                }
+                updateUI(state);
+            }, (error) => {
+                console.error("Erro no listener do Firestore:", error);
+                // Em caso de erro, força a tela de setup
+                updateUI(window.INITIAL_GAME_STATE); 
+            });
+        }
+
+        // --- Funções de Lógica do Jogo ---
+
+        /** Atualiza o estado do jogo no Firestore */
+        window.updateGameState = async function(newState) {
+            try {
+                await setDoc(window.gameDocRef, newState, { merge: true });
+            } catch (e) {
+                console.error("Erro ao atualizar o estado do jogo: ", e);
+                // Exibir erro suave na UI
+                showCustomMessage("Erro de Conexão. Tente novamente.", true);
+            }
+        }
+
+        /** Inicia um novo jogo contra outro jogador (Fase 1: Envenenamento) */
+        window.startMultiplayerGame = function() {
+            const newState = {
+                ...window.INITIAL_GAME_STATE,
+                gameState: 'POISONING',
+                mode: 'MULTIPLAYER',
+                starterUserId: window.userId,
+            };
+            window.updateGameState(newState);
+        }
+        
+        /** Inicia um novo jogo contra o Bot (Fase 2: Degustação) */
+        window.startBotGame = function() {
+            // O Bot escolhe o veneno secretamente
+            const poisonedIndex = Math.floor(Math.random() * window.FOOD_EMOJIS.length);
+
+            const newState = {
+                ...window.INITIAL_GAME_STATE,
+                gameState: 'GUESSING', // Pula a fase de envenenamento
+                mode: 'BOT',
+                poisonedEmojiId: poisonedIndex,
+                clickedIndices: [],
+                starterUserId: window.userId,
+            };
+            window.updateGameState(newState);
+
+            // Mensagem para iniciar o modo solo
+            showCustomMessage("O Bot envenenou um! Sua vez de DEGUSTAR.", false);
+        }
+
+
+        /** Jogador 1 (Poisoner) seleciona o emoji envenenado (Modo Multiplayer) */
+        window.selectPoison = function(index) {
+            // Garante que a seleção é feita apenas no estado 'POISONING'
+            const currentState = window.lastGameState;
+            if (currentState.gameState !== 'POISONING' || currentState.mode !== 'MULTIPLAYER') return;
+
+            // O jogo agora vai para a fase de Adivinhação
+            const newState = {
+                gameState: 'GUESSING',
+                poisonedEmojiId: index,
+                clickedIndices: [],
+            };
+            window.updateGameState(newState);
+
+            // Mensagem para transição de jogador
+            showCustomMessage("Alimento envenenado escolhido! Jogador 2, sua vez de COMER!", false);
+        }
+        
+        /** Jogador 2 (Eater) clica em um emoji */
+        window.makeGuess = function(index) {
+            const currentState = window.lastGameState;
+            if (currentState.gameState !== 'GUESSING' || currentState.clickedIndices.includes(index)) return;
+
+            // 1. O Jogador Clicou no Veneno?
+            if (index === currentState.poisonedEmojiId) {
+                // PERDEU
+                const newState = {
+                    gameState: 'GAME_OVER_LOSE',
+                };
+                window.updateGameState(newState);
+                return;
+            }
+
+            // 2. Não Clicou no Veneno, Adiciona à lista de Clicados
+            const newClickedIndices = [...currentState.clickedIndices, index];
+            let newState = {
+                clickedIndices: newClickedIndices,
+            };
+
+            // 3. O Jogador Ganhou? (29 de 30 emojis clicados)
+            if (newClickedIndices.length === window.FOOD_EMOJIS.length - 1) {
+                // GANHOU
+                newState.gameState = 'GAME_OVER_WIN';
+            }
+            
+            window.updateGameState(newState);
+        }
+
+        /** Exibe uma mensagem personalizada temporária (em vez de alert) */
+        function showCustomMessage(message, isError = false) {
+            const messageEl = document.getElementById('custom-message');
+            messageEl.textContent = message;
+            messageEl.className = `p-3 mb-4 rounded-xl text-center font-semibold transition-opacity duration-300 ${
+                isError ? 'bg-red-800 text-white shadow-xl' : 'bg-blue-600 text-white'
+            }`;
+            messageEl.classList.remove('opacity-0', 'hidden');
+
+            setTimeout(() => {
+                messageEl.classList.add('opacity-0');
+                // Adicionar hidden depois da transição para não bloquear cliques
+                setTimeout(() => messageEl.classList.add('hidden'), 300); 
+            }, 3000);
+        }
+
+
+        // --- Funções de Renderização da UI ---
+        
+        /** Renderiza o grid de emojis na tela */
+        function renderEmojis(gameState) {
+            const grid = document.getElementById('emoji-grid');
+            grid.innerHTML = ''; // Limpa o grid
+
+            const clickable = (gameState.gameState === 'POISONING' || gameState.gameState === 'GUESSING');
+            const poisoning = (gameState.gameState === 'POISONING');
+            const guessing = (gameState.gameState === 'GUESSING');
+            
+            window.FOOD_EMOJIS.forEach((emoji, index) => {
+                const item = document.createElement('div');
+                item.className = `emoji-item rounded-xl m-1 transition duration-200 ease-in-out`;
+                item.textContent = emoji;
+
+                if (clickable) {
+                    item.classList.add('active:scale-95');
+                    
+                    if (poisoning && gameState.mode === 'MULTIPLAYER') {
+                        // Modo Multiplayer: Seleção de Veneno
+                        item.classList.add('poisoning-selection');
+                        item.onclick = () => window.selectPoison(index);
+                    } else if (guessing) {
+                        // Modo Degustação (Multiplayer ou Bot)
+                        item.onclick = () => window.makeGuess(index);
+                        
+                        // Estado visual dos emojis para o Jogador 2 / Jogador Solo
+                        if (gameState.clickedIndices.includes(index)) {
+                            // Emoji clicado (seguro)
+                            item.classList.add('clicked', 'bg-green-700', 'opacity-50');
+                            item.style.fontSize = '2.5rem'; // Diminui um pouco para indicar que foi pego
+                        } else {
+                            // Emoji não clicado
+                            item.classList.add('bg-gray-800');
+                        }
+                    } else {
+                         item.classList.add('opacity-75'); // Não clicável nesse estado
+                    }
+                } else {
+                    item.classList.add('opacity-75'); // Inativo
+                }
+
+                grid.appendChild(item);
+            });
+        }
+        
+        /** Atualiza a UI com base no estado mais recente do Firestore */
+        function updateUI(gameState) {
+            window.lastGameState = gameState;
+            const mainContent = document.getElementById('main-content');
+            const header = document.getElementById('header-title');
+            const instructions = document.getElementById('instructions');
+            const gameOverModal = document.getElementById('game-over-modal');
+            
+            // Esconde todas as partes específicas primeiro
+            mainContent.classList.add('hidden');
+            gameOverModal.classList.add('hidden');
+            gameOverModal.className = 'game-over-modal absolute inset-0 flex flex-col items-center justify-center p-8 hidden';
+
+            switch (gameState.gameState) {
+                case 'SETUP':
+                    mainContent.classList.remove('hidden');
+                    header.textContent = "Escolha Seu Desafio";
+                    instructions.innerHTML = `
+                        <p class="mb-4">O objetivo: Encontre o alimento envenenado (ou deixe outro jogador encontrá-lo).</p>
+                        <div class="flex flex-col md:flex-row gap-4 mt-6 justify-center">
+                            <!-- Botão para Modo Solo (Contra o Bot) -->
+                            <button onclick="window.startBotGame()" class="w-full md:w-1/2 bg-yellow-500 hover:bg-yellow-600 text-gray-900 font-extrabold py-3 px-6 rounded-xl shadow-lg transition duration-200 transform hover:scale-105">
+                                🤖 JOGAR CONTRA O BOT (Solo)
+                            </button>
+                            <!-- Botão para Modo Multiplayer -->
+                            <button onclick="window.startMultiplayerGame()" class="w-full md:w-1/2 bg-red-500 hover:bg-red-600 text-white font-extrabold py-3 px-6 rounded-xl shadow-lg transition duration-200 transform hover:scale-105">
+                                🤝 JOGAR COM AMIGO (2 Pessoas)
+                            </button>
+                        </div>
+                        <p class="text-xs text-gray-500 mt-4">ID da Sessão: ${window.userId.substring(0, 8)}...</p>
+                    `;
+                    renderEmojis(gameState);
+                    break;
+
+                case 'POISONING':
+                    mainContent.classList.remove('hidden');
+                    header.textContent = "Fase 1: O Envenenamento";
+                    instructions.innerHTML = `
+                        <p class="text-xl font-bold text-red-400 mb-2">JOGADOR 1 (Envenenador)</p>
+                        <p class="mb-4">Escolha secretamente um dos 30 alimentos para ENVENENAR. Depois, passe o celular para o Jogador 2.</p>
+                        <p class="text-sm text-gray-400">A escolha ficará escondida.</p>
+                    `;
+                    renderEmojis(gameState);
+                    break;
+
+                case 'GUESSING':
+                    mainContent.classList.remove('hidden');
+                    // Exibe a pontuação de forma clara
+                    const remaining = window.FOOD_EMOJIS.length - 1 - gameState.clickedIndices.length;
+                    header.textContent = `Fase 2: A Degustação - ${gameState.clickedIndices.length}/29`;
+                    
+                    if (gameState.mode === 'BOT') {
+                         instructions.innerHTML = `
+                            <p class="text-xl font-bold text-yellow-400 mb-2">MODO SOLO: O BOT ESCOLHEU!</p>
+                            <p class="mb-4">Tente comer todos os alimentos seguros. Escolha com cautela!</p>
+                            <p class="text-sm text-gray-400">Alimentos seguros restantes: ${remaining}</p>
+                        `;
+                    } else {
+                        instructions.innerHTML = `
+                            <p class="text-xl font-bold text-green-400 mb-2">JOGADOR 2 (Degustador)</p>
+                            <p class="mb-4">Clique nos alimentos que você acha que são seguros. Se clicar no envenenado, é Game Over!</p>
+                            <p class="text-sm text-gray-400">Alimentos seguros restantes: ${remaining}</p>
+                        `;
+                    }
+                    renderEmojis(gameState);
+                    break;
+                
+                case 'GAME_OVER_WIN':
+                    showGameOverModal(true, gameState);
+                    break;
+
+                case 'GAME_OVER_LOSE':
+                    showGameOverModal(false, gameState);
+                    break;
+            }
+        }
+        
+        /** Exibe o modal de Game Over com a animação dramática (Cinema) */
+        function showGameOverModal(isWin, gameState) {
+            const modal = document.getElementById('game-over-modal');
+            const messageEl = document.getElementById('game-over-message');
+            const resultEmojiEl = document.getElementById('game-over-emoji');
+            
+            modal.classList.remove('hidden');
+
+            if (isWin) {
+                // Efeito Cinema: Vitória (Verde Neon Pulsante)
+                modal.classList.add('game-over-win');
+                messageEl.textContent = "VITÓRIA! O BANQUETE É SEU!";
+                resultEmojiEl.innerHTML = '🥳'; 
+            } else {
+                // Efeito Cinema: Derrota (Vermelho Sangue Pulsante)
+                modal.classList.add('game-over-lose');
+                messageEl.textContent = "GAME OVER! VOCÊ FOI ENVENENADO!";
+                // Revela o emoji envenenado
+                resultEmojiEl.innerHTML = window.FOOD_EMOJIS[gameState.poisonedEmojiId] + ' 💀';
+            }
+            
+            const restartButton = document.getElementById('restart-button');
+            restartButton.onclick = () => {
+                // Ao clicar em Jogar Novamente, volta para o Setup para escolher o modo
+                const newState = { ...window.INITIAL_GAME_STATE, gameState: 'SETUP' };
+                window.updateGameState(newState);
+            };
+        }
+
+        // --- Início do Programa ---
+        window.addEventListener('load', initializeFirebase);
+    </script>
+</head>
+<body class="min-h-screen p-4 flex flex-col items-center justify-center text-white">
+
+    <!-- Indicador de Carregamento -->
+    <div id="loading-state" class="text-center p-8">
+        <div class="animate-spin rounded-full h-12 w-12 border-b-4 border-yellow-500 mx-auto mb-4"></div>
+        <p class="text-lg">Conectando ao Banquete...</p>
+    </div>
+
+    <!-- Container Principal do Jogo (escondido até o Firebase inicializar) -->
+    <div id="game-container" class="hidden w-full max-w-xl p-6 bg-gray-800 rounded-2xl shadow-2xl relative">
+        
+        <!-- Mensagem Customizada (Substitui o alert/confirm) -->
+        <div id="custom-message" class="opacity-0 hidden absolute top-0 left-1/2 transform -translate-x-1/2 mt-4 max-w-sm w-full transition-opacity duration-300 pointer-events-none z-10"></div>
+        
+        <!-- Cabeçalho e Instruções -->
+        <div class="text-center mb-6">
+            <h1 id="header-title" class="text-3xl md:text-4xl font-black text-yellow-500 mb-2"></h1>
+            <div id="instructions" class="text-gray-300"></div>
+        </div>
+
+        <!-- Conteúdo Principal e Grid de Emojis -->
+        <div id="main-content">
+            <div id="emoji-grid" class="emoji-grid grid gap-3 p-4 bg-gray-900 rounded-xl shadow-inner">
+                <!-- Emojis renderizados via JS -->
+            </div>
+        </div>
+    </div>
+
+    <!-- Modal de Game Over (Animação Cinema) -->
+    <div id="game-over-modal" class="game-over-modal absolute inset-0 flex flex-col items-center justify-center p-8 hidden">
+        <div class="text-center p-8 bg-gray-900 bg-opacity-70 rounded-3xl shadow-2xl border-4 border-white transition-all duration-300">
+            <div id="game-over-emoji" class="text-8xl mb-6 transition-transform transform scale-150"></div>
+            <h2 id="game-over-message" class="text-4xl md:text-5xl font-black uppercase tracking-wider mb-6"></h2>
+            
+            <button id="restart-button" class="mt-8 bg-white text-gray-900 font-extrabold py-4 px-10 rounded-full shadow-2xl transition duration-300 transform hover:scale-105 active:scale-95 text-xl">
+                JOGAR NOVAMENTE
+            </button>
+        </div>
+    </div>
+
+</body>
+</html>
